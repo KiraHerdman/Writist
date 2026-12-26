@@ -1,6 +1,9 @@
 # WRITIST V1.2 - COMPLETE FEATURE OVERVIEW
 
 A distraction-free, keyboard-only Linux Writerdeck.
+
+This program is ment to be used on a text only debian based linux system but can be used on a GUI linux system as well with all the functionality on both systems.
+
 License: GNU General Public License v3.0 (GPLv3) | Copyright (c) 2026 Kira Herdman
 
 
