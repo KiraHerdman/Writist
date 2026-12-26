@@ -6,7 +6,7 @@ I have big plan's for this program, here is a list os some of the feature's
 
 2. Browse the WebDAV server's and Windows share's directly from the interface, as well as make directories, delete file's and directoire's on those server's.
 
-3. Battery indicator on system's with batterie's.
+3. Battery indicator on system's with batteries.
 
 4. The timer make's a sound when it is up.
 
