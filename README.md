@@ -1,4 +1,4 @@
-# WRITIST V1.1 - COMPLETE FEATURE OVERVIEW
+# WRITIST V1.2 - COMPLETE FEATURE OVERVIEW
 
 A distraction-free, keyboard-only Linux Writerdeck.
 License: GNU General Public License v3.0 (GPLv3) | Copyright (c) 2026 Kira Herdman
