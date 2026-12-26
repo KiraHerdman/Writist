@@ -119,15 +119,7 @@ class EnvironmentDetector:
     def can_use_gui_window(allow_gui=True):
         if not allow_gui or "--no-gui" in sys.argv[1:]:
             return False
-        if not EnvironmentDetector.has_gui_display() or tk is None:
-            return False
-        try:
-            probe = tk.Tk()
-            probe.withdraw()
-            probe.destroy()
-            return True
-        except Exception:
-            return False
+        return EnvironmentDetector.has_gui_display() and tk is not None
 
     @staticmethod
     def ensure_locale():
@@ -289,7 +281,7 @@ class EnvironmentDetector:
         }
 
 
-# Fullscreen GUI border wrapper that exposes a curses-like text grid to WritistApp.
+# Fullscreen GUI border wrapper backed by a diff-updated tk.Text grid.
 class GuiCursesScreen:
     COLOR_HEX = {
         curses.COLOR_BLACK: "#111111",
@@ -335,22 +327,31 @@ class GuiCursesScreen:
         )
         self.border_frame.pack(fill="both", expand=True)
 
-        self.canvas = tk.Canvas(
-            self.border_frame,
-            bg="#F5F5F0",
-            highlightthickness=0,
-            bd=0,
-        )
-        self.canvas.pack(fill="both", expand=True)
-
         family = self._pick_mono_family()
         self.font = tkfont.Font(family=family, size=max(10, min(32, font_size)))
+        self.font_family = self.font.actual("family")
+        self.font_size = self.font.actual("size")
         self.char_w = max(8, self.font.measure("M"))
         self.char_h = max(14, self.font.metrics("linespace"))
+        self.pad = 12
+
+        self.text = tk.Text(
+            self.border_frame,
+            bg="#F5F5F0",
+            fg="#111111",
+            insertbackground="#111111",
+            wrap="none",
+            highlightthickness=0,
+            bd=0,
+            padx=self.pad,
+            pady=self.pad,
+            undo=False,
+            cursor="xterm",
+        )
+        self.text.pack(fill="both", expand=True)
 
         self.rows = 24
         self.cols = 80
-        self.cells = {}
         self.bg_color = "#F5F5F0"
         self.pair_colors = {
             0: ("#111111", "#F5F5F0"),
@@ -358,6 +359,10 @@ class GuiCursesScreen:
             2: ("#F5F5F0", "#111111"),
             3: ("#111111", "#F5F5F0"),
         }
+        self._pending_spans = []
+        self._prev_rows = []
+        self._text_initialized = False
+
         self.cursor_y = 0
         self.cursor_x = 0
         self.timeout_ms = 500
@@ -365,12 +370,15 @@ class GuiCursesScreen:
         self.pending_resize = False
         self.key_queue = queue.Queue()
 
+        self._configure_tags()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.canvas.bind("<Configure>", self._on_resize)
+        self.text.bind("<Configure>", self._on_resize)
+        self.text.bind("<KeyPress>", self._on_keypress)
         self.root.bind("<KeyPress>", self._on_keypress)
-        self.canvas.bind("<Button-1>", lambda _e: self.canvas.focus_set())
-        self.canvas.focus_set()
+        self.text.bind("<Button-1>", self._on_click)
+        self.text.focus_set()
         self._recompute_grid()
+        self.erase()
 
     def _pick_mono_family(self):
         try:
@@ -382,25 +390,47 @@ class GuiCursesScreen:
                 return candidate
         return "TkFixedFont"
 
+    def _tag_name(self, role, bold, reverse):
+        return f"r{role}{'_b' if bold else ''}{'_rev' if reverse else ''}"
+
+    def _configure_tags(self):
+        fg_cursor = self.pair_colors.get(3, ("#111111", self.bg_color))[0]
+        self.text.configure(bg=self.bg_color, insertbackground=fg_cursor)
+        for role, (fg, bg) in self.pair_colors.items():
+            for bold in (False, True):
+                for rev in (False, True):
+                    name = self._tag_name(role, bold, rev)
+                    f_fg, f_bg = (bg, fg) if rev else (fg, bg)
+                    font_spec = (self.font_family, self.font_size, "bold" if bold else "normal")
+                    self.text.tag_configure(name, foreground=f_fg, background=f_bg, font=font_spec)
+
     def _on_close(self):
         self.closed = True
         self.key_queue.put(17)
+
+    def _on_click(self, _event):
+        self.text.focus_set()
+        return "break"
 
     def _on_resize(self, event):
         old_rows, old_cols = self.rows, self.cols
         self._recompute_grid(event.width, event.height)
         if (self.rows, self.cols) != (old_rows, old_cols):
             self.pending_resize = True
+            self._prev_rows = []
+            self._text_initialized = False
+            self.erase()
             self.key_queue.put(curses.KEY_RESIZE)
 
     def _recompute_grid(self, width=None, height=None):
         if width is None or height is None:
             self.root.update_idletasks()
-            width = self.canvas.winfo_width() or self.root.winfo_screenwidth()
-            height = self.canvas.winfo_height() or self.root.winfo_screenheight()
-        pad = 12
-        self.cols = max(25, (max(1, width - pad * 2)) // self.char_w)
-        self.rows = max(6, (max(1, height - pad * 2)) // self.char_h)
+            width = self.text.winfo_width() or self.root.winfo_screenwidth()
+            height = self.text.winfo_height() or self.root.winfo_screenheight()
+        inner_w = max(1, width - self.pad * 2)
+        inner_h = max(1, height - self.pad * 2)
+        self.cols = max(25, inner_w // self.char_w)
+        self.rows = max(6, inner_h // self.char_h)
 
     def _on_keypress(self, event):
         state = getattr(event, "state", 0)
@@ -441,14 +471,13 @@ class GuiCursesScreen:
             if code in (9, 10, 27) or 32 <= code <= 126:
                 self.key_queue.put(code)
                 return "break"
-        return None
+        return "break"
 
     def apply_theme_colors(self, fg_code, bg_code, accent_code):
         fg = self.COLOR_HEX.get(fg_code, "#111111")
         bg = self.COLOR_HEX.get(bg_code, "#F5F5F0")
         accent = self.COLOR_HEX.get(accent_code, "#111111")
         self.bg_color = bg
-        self.canvas.configure(bg=bg)
         self.border_frame.configure(bg=accent, highlightbackground=accent)
         self.pair_colors = {
             0: (fg, bg),
@@ -456,6 +485,8 @@ class GuiCursesScreen:
             2: (bg, accent),
             3: (accent, bg),
         }
+        self._configure_tags()
+        self._prev_rows = []
 
     def keypad(self, _enabled):
         pass
@@ -467,66 +498,102 @@ class GuiCursesScreen:
         return self.rows, self.cols
 
     def erase(self):
-        self.cells.clear()
+        self._pending_spans = [[] for _ in range(self.rows)]
 
     def bkgd(self, _ch, attr):
         _, bg, _ = self._attr_to_colors(attr)
-        self.bg_color = bg
-        self.canvas.configure(bg=bg)
+        if bg != self.bg_color:
+            self.bg_color = bg
+            self.text.configure(bg=bg)
 
-    def _attr_to_colors(self, attr):
+    def _attr_to_tag(self, attr):
         if isinstance(attr, GuiAttr):
-            fg, bg = self.pair_colors.get(attr.role, ("#111111", self.bg_color))
+            role = attr.role if attr.role in self.pair_colors else 1
+            fg, bg = self.pair_colors.get(role, ("#111111", self.bg_color))
             bold = attr.bold
             reverse = attr.reverse
         else:
-            pair_num = curses.pair_number(attr)
-            fg, bg = self.pair_colors.get(pair_num, ("#111111", self.bg_color))
+            role = curses.pair_number(attr)
+            if role not in self.pair_colors:
+                role = 1
+            fg, bg = self.pair_colors.get(role, ("#111111", self.bg_color))
             bold = bool(attr & curses.A_BOLD)
             reverse = bool(attr & curses.A_REVERSE)
+        tag = self._tag_name(role, bold, reverse)
         if reverse:
             fg, bg = bg, fg
+        return tag, fg, bg, bold
+
+    def _attr_to_colors(self, attr):
+        _, fg, bg, bold = self._attr_to_tag(attr)
         return fg, bg, bold
 
     def addstr(self, y, x, text, attr=0):
-        if y < 0 or y >= self.rows:
+        if y < 0 or y >= self.rows or x >= self.cols:
             return
-        fg, bg, bold = self._attr_to_colors(attr)
-        for i, ch in enumerate(text):
-            cx = x + i
-            if 0 <= cx < self.cols:
-                self.cells[(y, cx)] = (ch, fg, bg, bold)
+        clipped = text[: max(0, self.cols - x)]
+        if not clipped:
+            return
+        tag, _, _, _ = self._attr_to_tag(attr)
+        self._pending_spans[y].append((x, clipped, tag))
 
     def move(self, y, x):
         self.cursor_y = max(0, min(self.rows - 1, y))
         self.cursor_x = max(0, min(self.cols - 1, x))
 
+    def _ensure_line_skeleton(self):
+        if self._text_initialized and len(self._prev_rows) == self.rows:
+            return
+        self.text.delete("1.0", "end")
+        blank_line = " " * self.cols
+        for y in range(self.rows):
+            suffix = "\n" if y < self.rows - 1 else ""
+            self.text.insert("end", blank_line + suffix, "r1")
+        self._prev_rows = [(blank_line, (("r1", self.cols),))] * self.rows
+        self._text_initialized = True
+
     def refresh(self):
         if self.closed:
             return
-        self.canvas.delete("all")
-        pad = 12
-        for (y, x), (ch, fg, bg, bold) in self.cells.items():
-            x0 = pad + x * self.char_w
-            y0 = pad + y * self.char_h
-            if bg != self.bg_color:
-                self.canvas.create_rectangle(
-                    x0, y0, x0 + self.char_w, y0 + self.char_h, fill=bg, outline=bg
-                )
-            if ch != " ":
-                font = (self.font.actual("family"), self.font.actual("size"), "bold" if bold else "normal")
-                self.canvas.create_text(
-                    x0, y0, text=ch, fill=fg, font=font, anchor="nw"
-                )
-
-        cx0 = pad + self.cursor_x * self.char_w
-        cy0 = pad + self.cursor_y * self.char_h
-        cursor_fg = self.pair_colors.get(3, ("#111111", self.bg_color))[0]
-        self.canvas.create_rectangle(
-            cx0, cy0 + self.char_h - 3, cx0 + self.char_w, cy0 + self.char_h,
-            fill=cursor_fg, outline=cursor_fg
-        )
         try:
+            self._ensure_line_skeleton()
+            default_tag = "r1"
+            for y in range(self.rows):
+                chars = [" "] * self.cols
+                tags = [default_tag] * self.cols
+                for x, chunk, tag in self._pending_spans[y]:
+                    for i, ch in enumerate(chunk):
+                        cx = x + i
+                        if 0 <= cx < self.cols:
+                            chars[cx] = ch
+                            tags[cx] = tag
+                line_str = "".join(chars)
+
+                runs = []
+                run_start = 0
+                while run_start < self.cols:
+                    run_tag = tags[run_start]
+                    run_end = run_start + 1
+                    while run_end < self.cols and tags[run_end] == run_tag:
+                        run_end += 1
+                    runs.append((run_tag, run_end - run_start))
+                    run_start = run_end
+                runs_key = tuple(runs)
+
+                prev_str, prev_runs = self._prev_rows[y]
+                if line_str != prev_str or runs_key != prev_runs:
+                    line_start = f"{y + 1}.0"
+                    line_end = f"{y + 1}.end"
+                    self.text.delete(line_start, line_end)
+                    pos = 0
+                    for run_tag, length in runs:
+                        self.text.insert(f"{y + 1}.{pos}", line_str[pos : pos + length], run_tag)
+                        pos += length
+                    self._prev_rows[y] = (line_str, runs_key)
+
+            insert_idx = f"{self.cursor_y + 1}.{self.cursor_x}"
+            self.text.mark_set("insert", insert_idx)
+            self.text.see(insert_idx)
             self.root.update_idletasks()
             self.root.update()
         except tk.TclError:
@@ -684,6 +751,8 @@ class WritingStats:
         self.word_goal = max(0, int(word_goal))
         self.timer_duration = 0
         self.timer_end = None
+        self._cached_key = None
+        self._cached_metrics = None
 
     def _load_overall_words(self):
         if self.stats_file.exists():
@@ -741,6 +810,15 @@ class WritingStats:
         mins, secs = divmod(elapsed, 60)
         hours, mins = divmod(mins, 60)
         return f"{hours:02d}:{mins:02d}:{secs:02d}"
+
+    def analyze_text_cached(self, lines):
+        key = tuple(lines)
+        if key == self._cached_key and self._cached_metrics is not None:
+            return self._cached_metrics
+        metrics = self.analyze_text(lines)
+        self._cached_key = key
+        self._cached_metrics = metrics
+        return metrics
 
     @staticmethod
     def analyze_text(lines):
@@ -1053,7 +1131,7 @@ class WritistApp:
             if resolved.is_file() and FileManager.is_supported(resolved):
                 self.lines = FileManager.load_file(resolved, root=self.root_dir)
                 self.current_file = str(resolved)
-                self.stats.reset_baseline(self.stats.analyze_text(self.lines)["words"])
+                self.stats.reset_baseline(self.stats.analyze_text_cached(self.lines)["words"])
                 self.status_message = f"Loaded {resolved.name}"
         except Exception as err:
             self.status_message = f"Startup open skipped: {err}"
@@ -1074,7 +1152,7 @@ class WritistApp:
         self.cursor_y = min(cy, len(self.lines) - 1)
         self.cursor_x = min(cx, len(self.lines[self.cursor_y]))
         self.dirty = True
-        self.stats.reset_baseline(self.stats.analyze_text(self.lines)["words"])
+        self.stats.reset_baseline(self.stats.analyze_text_cached(self.lines)["words"])
         self.status_message = "Undid last change."
 
     def _persist_prefs(self):
@@ -1304,7 +1382,7 @@ class WritistApp:
 
     def _mark_modified(self):
         self.dirty = True
-        metrics = self.stats.analyze_text(self.lines)
+        metrics = self.stats.analyze_text_cached(self.lines)
         self.stats.update_word_progress(metrics["words"])
 
     def _fit_bar(self, parts, max_x, sep=" | "):
@@ -1369,7 +1447,7 @@ class WritistApp:
             _, _, chunk = rows[row_idx]
             self._safe_addstr(screen_offset + 1, left_margin, chunk, self.theme.attr(1))
 
-        metrics = self.stats.analyze_text(self.lines)
+        metrics = self.stats.analyze_text_cached(self.lines)
         metric_parts = []
         if self.show_metrics["words"]:
             metric_parts.append(f"W:{metrics['words']}")
@@ -1440,7 +1518,6 @@ class WritistApp:
         self.last_query = query
         needle = query.lower()
 
-        # Search from current cursor forward, then wrap around.
         total = len(self.lines)
         for offset in range(total):
             idx = (self.cursor_y + offset) % total
@@ -1676,7 +1753,7 @@ class WritistApp:
                         self.scroll_row = 0
                         self.dirty = False
                         self.undo_stack.clear()
-                        self.stats.reset_baseline(self.stats.analyze_text(self.lines)["words"])
+                        self.stats.reset_baseline(self.stats.analyze_text_cached(self.lines)["words"])
                         self.status_message = f"Loaded {target.name}"
                     except Exception as err:
                         self.status_message = f"Open error: {err}"
@@ -1846,12 +1923,15 @@ def main():
     cfg = ConfigManager()
 
     if EnvironmentDetector.can_use_gui_window(allow_gui=not args.no_gui):
-        gui_screen = GuiCursesScreen(font_size=cfg.data.get("font_size", 15))
         try:
-            WritistApp(gui_screen, initial_file=args.file_path).run()
-        finally:
-            gui_screen.close()
-        return
+            gui_screen = GuiCursesScreen(font_size=cfg.data.get("font_size", 15))
+            try:
+                WritistApp(gui_screen, initial_file=args.file_path).run()
+            finally:
+                gui_screen.close()
+            return
+        except Exception:
+            pass
 
     if EnvironmentDetector.launch_in_terminal_if_needed():
         return
