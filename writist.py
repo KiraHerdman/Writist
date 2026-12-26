@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
-Writist V1.1 - A distraction-free, keyboard-only Linux Writerdeck.
-Version: 1.1
+Writist V1.2 - A distraction-free, keyboard-only Linux Writerdeck.
+Version: 1.2
 License: GNU General Public License v3.0 (GPLv3)
 Copyright (c) 2026 Kira Herdman.
 """
 
+import argparse
 import base64
 import curses
 import fcntl
 import json
 import locale
 import os
+import queue
 import re
 import shutil
 import struct
@@ -22,6 +24,75 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    import tkinter as tk
+    import tkinter.font as tkfont
+except Exception:  # pragma: no cover
+    tk = None
+    tkfont = None
+
+
+APP_VERSION = "1.2"
+APP_TITLE = f"Writist V{APP_VERSION}"
+
+
+# Lightweight attribute object for GUI mode so curses.color_pair() is never called.
+class GuiAttr:
+    def __init__(self, role=1, bold=False, reverse=False):
+        self.role = role
+        self.bold = bold
+        self.reverse = reverse
+
+    def __or__(self, other):
+        if isinstance(other, int):
+            return GuiAttr(
+                role=self.role,
+                bold=self.bold or bool(other & curses.A_BOLD),
+                reverse=self.reverse or bool(other & curses.A_REVERSE),
+            )
+        return NotImplemented
+
+
+# Persistent user preferences stored in ~/.writist_config.json.
+class ConfigManager:
+    def __init__(self):
+        self.config_file = Path.home() / ".writist_config.json"
+        self.data = {
+            "theme_index": 0,
+            "layout_index": 0,
+            "font_size": 15,
+            "word_goal": 0,
+            "show_metrics": {
+                "chars": True,
+                "words": True,
+                "paragraphs": True,
+                "read_time": True,
+            },
+        }
+        self.load()
+
+    def load(self):
+        if not self.config_file.exists():
+            return
+        try:
+            loaded = json.loads(self.config_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for key in ("theme_index", "layout_index", "font_size", "word_goal"):
+                    if key in loaded and isinstance(loaded[key], int):
+                        self.data[key] = loaded[key]
+                if isinstance(loaded.get("show_metrics"), dict):
+                    for k in self.data["show_metrics"]:
+                        if isinstance(loaded["show_metrics"].get(k), bool):
+                            self.data["show_metrics"][k] = loaded["show_metrics"][k]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def save(self):
+        try:
+            self.config_file.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
 
 # Detects GUI vs TTY, normalizes locale/TERM, requests fullscreen, and can re-launch inside a monospace terminal app.
 class EnvironmentDetector:
@@ -29,9 +100,9 @@ class EnvironmentDetector:
     TERMINAL_EMULATORS = [
         ("x-terminal-emulator", []),
         ("foot", ["--fullscreen"]),
-        ("alacritty", ["--option", "window.startup_mode=\"Fullscreen\"", "-e"]),
+        ("alacritty", ["--option", 'window.startup_mode="Fullscreen"', "-e"]),
         ("kitty", ["--start-as=fullscreen"]),
-        ("wezterm", ["start", "--", ]),
+        ("wezterm", ["start", "--"]),
         ("gnome-terminal", ["--full-screen", "--"]),
         ("konsole", ["--fullscreen", "-e"]),
         ("xfce4-terminal", ["--fullscreen", "-e"]),
@@ -39,6 +110,24 @@ class EnvironmentDetector:
         ("mate-terminal", ["--full-screen", "-e"]),
         ("xterm", ["-fullscreen", "-fa", "Monospace", "-fs", "12", "-e"]),
     ]
+
+    @staticmethod
+    def has_gui_display():
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+    @staticmethod
+    def can_use_gui_window(allow_gui=True):
+        if not allow_gui or "--no-gui" in sys.argv[1:]:
+            return False
+        if not EnvironmentDetector.has_gui_display() or tk is None:
+            return False
+        try:
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     def ensure_locale():
@@ -61,7 +150,7 @@ class EnvironmentDetector:
 
     @staticmethod
     def ensure_valid_term():
-        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        has_gui = EnvironmentDetector.has_gui_display()
         term = os.environ.get("TERM", "").strip()
         candidates = []
         if term and term != "unknown":
@@ -117,7 +206,6 @@ class EnvironmentDetector:
             return False
         os.environ["WRITIST_FULLSCREEN_APPLIED"] = "1"
 
-        # X11 window manager fullscreen hint if WINDOWID is exposed.
         window_id = os.environ.get("WINDOWID", "").strip()
         if os.environ.get("DISPLAY") and window_id:
             wmctrl = shutil.which("wmctrl")
@@ -147,12 +235,10 @@ class EnvironmentDetector:
                 except OSError:
                     pass
 
-        # Linux console TTY unblank / cursor-clear fallback.
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and sys.stdout.isatty():
+        if not EnvironmentDetector.has_gui_display() and sys.stdout.isatty():
             try:
                 sys.stdout.write("\x1b[9;0]")
                 sys.stdout.flush()
-                # TIOCLINUX subcode 11 (unblank console)
                 fcntl.ioctl(sys.stdout.fileno(), 0x541B, struct.pack("B", 11))
                 return True
             except OSError:
@@ -171,7 +257,7 @@ class EnvironmentDetector:
         env = os.environ.copy()
         env["WRITIST_SPAWNED"] = "1"
         if not env.get("TERM") or env["TERM"] == "unknown":
-            env["TERM"] = "xterm-256color" if (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")) else "linux"
+            env["TERM"] = "xterm-256color" if EnvironmentDetector.has_gui_display() else "linux"
 
         for exe, prefix_args in EnvironmentDetector.TERMINAL_EMULATORS:
             found = shutil.which(exe)
@@ -186,11 +272,14 @@ class EnvironmentDetector:
         return False
 
     @staticmethod
-    def get_environment_info():
+    def get_environment_info(gui_mode=False):
         loc = EnvironmentDetector.ensure_locale()
         resolved_term = EnvironmentDetector.ensure_valid_term()
-        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-        mode = "GUI Terminal" if has_gui else "Headless TTY"
+        has_gui = EnvironmentDetector.has_gui_display()
+        if gui_mode:
+            mode = "GUI Fullscreen Frame"
+        else:
+            mode = "GUI Terminal" if has_gui else "Headless TTY"
         return {
             "has_gui": has_gui,
             "term": resolved_term,
@@ -198,6 +287,296 @@ class EnvironmentDetector:
             "mode": mode,
             "font": EnvironmentDetector.MONO_FONT_NAME,
         }
+
+
+# Fullscreen GUI border wrapper that exposes a curses-like text grid to WritistApp.
+class GuiCursesScreen:
+    COLOR_HEX = {
+        curses.COLOR_BLACK: "#111111",
+        curses.COLOR_WHITE: "#F5F5F0",
+        curses.COLOR_YELLOW: "#FFB000",
+        curses.COLOR_GREEN: "#33FF66",
+        curses.COLOR_CYAN: "#66E0FF",
+        curses.COLOR_BLUE: "#10243E",
+    }
+
+    KEYSYM_TO_CURSES = {
+        "Up": curses.KEY_UP,
+        "Down": curses.KEY_DOWN,
+        "Left": curses.KEY_LEFT,
+        "Right": curses.KEY_RIGHT,
+        "Prior": curses.KEY_PPAGE,
+        "Page_Up": curses.KEY_PPAGE,
+        "Next": curses.KEY_NPAGE,
+        "Page_Down": curses.KEY_NPAGE,
+        "Home": curses.KEY_HOME,
+        "End": curses.KEY_END,
+        "BackSpace": curses.KEY_BACKSPACE,
+        "Delete": curses.KEY_DC,
+        "Return": 10,
+        "KP_Enter": 10,
+        "Tab": 9,
+        "Escape": 27,
+        "F1": curses.KEY_F1,
+    }
+
+    def __init__(self, font_size=15):
+        self.root = tk.Tk()
+        self.root.title(APP_TITLE)
+        self.root.attributes("-fullscreen", True)
+
+        self.border_frame = tk.Frame(
+            self.root,
+            bg="#2A2A2A",
+            bd=6,
+            relief="ridge",
+            highlightthickness=2,
+            highlightbackground="#555555",
+        )
+        self.border_frame.pack(fill="both", expand=True)
+
+        self.canvas = tk.Canvas(
+            self.border_frame,
+            bg="#F5F5F0",
+            highlightthickness=0,
+            bd=0,
+        )
+        self.canvas.pack(fill="both", expand=True)
+
+        family = self._pick_mono_family()
+        self.font = tkfont.Font(family=family, size=max(10, min(32, font_size)))
+        self.char_w = max(8, self.font.measure("M"))
+        self.char_h = max(14, self.font.metrics("linespace"))
+
+        self.rows = 24
+        self.cols = 80
+        self.cells = {}
+        self.bg_color = "#F5F5F0"
+        self.pair_colors = {
+            0: ("#111111", "#F5F5F0"),
+            1: ("#111111", "#F5F5F0"),
+            2: ("#F5F5F0", "#111111"),
+            3: ("#111111", "#F5F5F0"),
+        }
+        self.cursor_y = 0
+        self.cursor_x = 0
+        self.timeout_ms = 500
+        self.closed = False
+        self.pending_resize = False
+        self.key_queue = queue.Queue()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.canvas.bind("<Configure>", self._on_resize)
+        self.root.bind("<KeyPress>", self._on_keypress)
+        self.canvas.bind("<Button-1>", lambda _e: self.canvas.focus_set())
+        self.canvas.focus_set()
+        self._recompute_grid()
+
+    def _pick_mono_family(self):
+        try:
+            families = set(tkfont.families(self.root))
+        except Exception:
+            return "TkFixedFont"
+        for candidate in ("DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Monospace", "Courier New"):
+            if candidate in families:
+                return candidate
+        return "TkFixedFont"
+
+    def _on_close(self):
+        self.closed = True
+        self.key_queue.put(17)
+
+    def _on_resize(self, event):
+        old_rows, old_cols = self.rows, self.cols
+        self._recompute_grid(event.width, event.height)
+        if (self.rows, self.cols) != (old_rows, old_cols):
+            self.pending_resize = True
+            self.key_queue.put(curses.KEY_RESIZE)
+
+    def _recompute_grid(self, width=None, height=None):
+        if width is None or height is None:
+            self.root.update_idletasks()
+            width = self.canvas.winfo_width() or self.root.winfo_screenwidth()
+            height = self.canvas.winfo_height() or self.root.winfo_screenheight()
+        pad = 12
+        self.cols = max(25, (max(1, width - pad * 2)) // self.char_w)
+        self.rows = max(6, (max(1, height - pad * 2)) // self.char_h)
+
+    def _on_keypress(self, event):
+        state = getattr(event, "state", 0)
+        ctrl_pressed = bool(state & 0x4)
+        keysym = event.keysym
+
+        if ctrl_pressed and keysym:
+            low = keysym.lower()
+            ctrl_map = {
+                "f": 6,
+                "g": 7,
+                "n": 14,
+                "o": 15,
+                "p": 16,
+                "q": 17,
+                "r": 18,
+                "s": 19,
+                "t": 20,
+                "w": 23,
+                "k": 11,
+                "y": 25,
+                "z": 26,
+            }
+            if low in ctrl_map:
+                self.key_queue.put(ctrl_map[low])
+                return "break"
+
+        if keysym in self.KEYSYM_TO_CURSES:
+            self.key_queue.put(self.KEYSYM_TO_CURSES[keysym])
+            return "break"
+
+        if event.char and len(event.char) == 1:
+            code = ord(event.char)
+            if code == 127:
+                code = curses.KEY_BACKSPACE
+            elif code == 13:
+                code = 10
+            if code in (9, 10, 27) or 32 <= code <= 126:
+                self.key_queue.put(code)
+                return "break"
+        return None
+
+    def apply_theme_colors(self, fg_code, bg_code, accent_code):
+        fg = self.COLOR_HEX.get(fg_code, "#111111")
+        bg = self.COLOR_HEX.get(bg_code, "#F5F5F0")
+        accent = self.COLOR_HEX.get(accent_code, "#111111")
+        self.bg_color = bg
+        self.canvas.configure(bg=bg)
+        self.border_frame.configure(bg=accent, highlightbackground=accent)
+        self.pair_colors = {
+            0: (fg, bg),
+            1: (fg, bg),
+            2: (bg, accent),
+            3: (accent, bg),
+        }
+
+    def keypad(self, _enabled):
+        pass
+
+    def timeout(self, ms):
+        self.timeout_ms = ms
+
+    def getmaxyx(self):
+        return self.rows, self.cols
+
+    def erase(self):
+        self.cells.clear()
+
+    def bkgd(self, _ch, attr):
+        _, bg, _ = self._attr_to_colors(attr)
+        self.bg_color = bg
+        self.canvas.configure(bg=bg)
+
+    def _attr_to_colors(self, attr):
+        if isinstance(attr, GuiAttr):
+            fg, bg = self.pair_colors.get(attr.role, ("#111111", self.bg_color))
+            bold = attr.bold
+            reverse = attr.reverse
+        else:
+            pair_num = curses.pair_number(attr)
+            fg, bg = self.pair_colors.get(pair_num, ("#111111", self.bg_color))
+            bold = bool(attr & curses.A_BOLD)
+            reverse = bool(attr & curses.A_REVERSE)
+        if reverse:
+            fg, bg = bg, fg
+        return fg, bg, bold
+
+    def addstr(self, y, x, text, attr=0):
+        if y < 0 or y >= self.rows:
+            return
+        fg, bg, bold = self._attr_to_colors(attr)
+        for i, ch in enumerate(text):
+            cx = x + i
+            if 0 <= cx < self.cols:
+                self.cells[(y, cx)] = (ch, fg, bg, bold)
+
+    def move(self, y, x):
+        self.cursor_y = max(0, min(self.rows - 1, y))
+        self.cursor_x = max(0, min(self.cols - 1, x))
+
+    def refresh(self):
+        if self.closed:
+            return
+        self.canvas.delete("all")
+        pad = 12
+        for (y, x), (ch, fg, bg, bold) in self.cells.items():
+            x0 = pad + x * self.char_w
+            y0 = pad + y * self.char_h
+            if bg != self.bg_color:
+                self.canvas.create_rectangle(
+                    x0, y0, x0 + self.char_w, y0 + self.char_h, fill=bg, outline=bg
+                )
+            if ch != " ":
+                font = (self.font.actual("family"), self.font.actual("size"), "bold" if bold else "normal")
+                self.canvas.create_text(
+                    x0, y0, text=ch, fill=fg, font=font, anchor="nw"
+                )
+
+        cx0 = pad + self.cursor_x * self.char_w
+        cy0 = pad + self.cursor_y * self.char_h
+        cursor_fg = self.pair_colors.get(3, ("#111111", self.bg_color))[0]
+        self.canvas.create_rectangle(
+            cx0, cy0 + self.char_h - 3, cx0 + self.char_w, cy0 + self.char_h,
+            fill=cursor_fg, outline=cursor_fg
+        )
+        try:
+            self.root.update_idletasks()
+            self.root.update()
+        except tk.TclError:
+            self.closed = True
+
+    def getch(self):
+        if self.closed:
+            return 17
+        deadline = None if self.timeout_ms < 0 else (time.time() + self.timeout_ms / 1000.0)
+        while not self.closed:
+            if not self.key_queue.empty():
+                return self.key_queue.get_nowait()
+            try:
+                self.root.update_idletasks()
+                self.root.update()
+            except tk.TclError:
+                self.closed = True
+                return 17
+            if deadline is not None and time.time() >= deadline:
+                return -1
+            time.sleep(0.015)
+        return 17
+
+    def getstr(self, y, x, max_len, secret=False):
+        buf = []
+        self.timeout(-1)
+        prompt_attr = GuiAttr(role=2)
+        while True:
+            display = ("*" * len(buf)) if secret else "".join(buf)
+            self.addstr(y, x, display.ljust(max_len)[:max_len], prompt_attr)
+            self.move(y, x + min(len(buf), max_len - 1))
+            self.refresh()
+            key = self.getch()
+            if key in (10, 13, curses.KEY_ENTER):
+                return "".join(buf).encode("utf-8")
+            if key == 27:
+                return b""
+            if key in (8, 127, curses.KEY_BACKSPACE):
+                if buf:
+                    buf.pop()
+            elif 32 <= key <= 126 and len(buf) < max_len:
+                buf.append(chr(key))
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.root.destroy()
+            except tk.TclError:
+                pass
 
 
 # Manages color themes tailored for writers with safe monochrome fallbacks for minimal terminals.
@@ -210,20 +589,25 @@ class ThemeManager:
         "High Contrast": (curses.COLOR_WHITE, curses.COLOR_BLACK, curses.COLOR_CYAN),
     }
 
-    def __init__(self):
+    def __init__(self, gui_screen=None, initial_index=0):
+        self.gui_screen = gui_screen
         self.theme_names = list(self.THEMES.keys())
-        self.current_index = 0
+        self.current_index = initial_index % len(self.theme_names)
         self.colors_enabled = False
 
     def apply_theme(self):
         self.colors_enabled = False
+        name = self.theme_names[self.current_index]
+        fg, bg, accent = self.THEMES[name]
+        if self.gui_screen is not None:
+            self.gui_screen.apply_theme_colors(fg, bg, accent)
+            self.colors_enabled = True
+            return
         try:
             if not curses.has_colors():
                 return
             curses.start_color()
             curses.use_default_colors()
-            name = self.theme_names[self.current_index]
-            fg, bg, accent = self.THEMES[name]
             curses.init_pair(1, fg, bg)
             curses.init_pair(2, bg, accent)
             curses.init_pair(3, accent, bg)
@@ -232,6 +616,10 @@ class ThemeManager:
             self.colors_enabled = False
 
     def attr(self, role):
+        if self.gui_screen is not None:
+            if self.colors_enabled:
+                return GuiAttr(role=role, bold=(role == 3))
+            return GuiAttr(role=1, bold=(role == 3), reverse=(role == 2))
         if self.colors_enabled:
             base = curses.color_pair(role)
             return (base | curses.A_BOLD) if role == 3 else base
@@ -262,8 +650,8 @@ class PageLayoutManager:
         ("Wide (100 cols)", 100),
     ]
 
-    def __init__(self):
-        self.preset_index = 0
+    def __init__(self, initial_index=0):
+        self.preset_index = initial_index % len(self.PRESETS)
 
     @property
     def current_name(self):
@@ -285,14 +673,15 @@ class PageLayoutManager:
         return min(usable, target)
 
 
-# Tracks current session word counts, overall lifetime words, and optional countdown timers.
+# Tracks current session word counts, sprint goals, overall lifetime words, and optional countdown timers.
 class WritingStats:
-    def __init__(self):
+    def __init__(self, word_goal=0):
         self.stats_file = Path.home() / ".writist_stats.json"
         self.overall_words = self._load_overall_words()
         self.session_start_time = time.time()
         self.baseline_words = 0
         self.session_words_typed = 0
+        self.word_goal = max(0, int(word_goal))
         self.timer_duration = 0
         self.timer_end = None
 
@@ -323,6 +712,12 @@ class WritingStats:
             self.session_words_typed += delta
             self.overall_words += delta
         self.baseline_words = current_word_count
+
+    def get_goal_status(self):
+        if self.word_goal <= 0:
+            return ""
+        pct = min(100, int((self.session_words_typed / self.word_goal) * 100))
+        return f"G:{self.session_words_typed}/{self.word_goal}({pct}%)"
 
     def start_timer(self, minutes):
         if minutes <= 0:
@@ -436,7 +831,7 @@ class FileManager:
         path = FileManager.resolve_within_root(filepath, root=root_path)
         if not FileManager.is_supported(path):
             raise ValueError("Only .txt and .rtf formats are supported.")
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         if path.suffix.lower() == ".rtf":
             text = FileManager._rtf_to_plain(raw)
         else:
@@ -559,6 +954,7 @@ class FileManager:
         text = re.sub(r"\\line\s?", "\n", text)
         text = re.sub(r"{\\[^{}]+}", "", text)
         text = re.sub(r"\\[a-zA-Z]+\d*\s?", "", text)
+        text = text.replace("\\{", "{").replace("\\}", "}").replace("\\\\", "\\")
         text = text.replace("{", "").replace("}", "")
         return text.strip()
 
@@ -602,30 +998,38 @@ class NetworkTransfer:
             return False, f"WebDAV error: {err}"
 
 
-# Main text-based UI controller with always-on word wrap, page scaling, and folder/file management.
+# Main text-based UI controller with always-on word wrap, page scaling, undo, search, and folder/file management.
 class WritistApp:
     SHORTCUTS = [
         ("Ctrl+G / F1", "Open Command Menu"),
         ("Ctrl+N", "New Document (.txt / .rtf)"),
         ("Ctrl+O", "File & Folder Manager"),
         ("Ctrl+S", "Save Current Document"),
+        ("Ctrl+F", "Find Text in Document"),
+        ("Ctrl+Z", "Undo Last Edit"),
+        ("Ctrl+W", "Set Session Word Goal"),
         ("Ctrl+P", "Cycle Page Size Preset"),
         ("Ctrl+K", "Toggle Display Counters"),
         ("Ctrl+R", "Set / Disable Writing Timer"),
         ("Ctrl+T", "Cycle Writer Color Theme"),
         ("Ctrl+Y", "Transfer File (WebDAV)"),
         ("Ctrl+Q", "Quit Writist"),
-        ("Arrows/Home/End", "Move Cursor"),
+        ("Arrows/PgUp/PgDn", "Navigate Document"),
         ("Enter / Backspace", "Split or Join Lines"),
         ("Tab", "Insert 4 Spaces"),
     ]
 
-    def __init__(self, stdscr):
+    def __init__(self, stdscr, initial_file=None):
         self.stdscr = stdscr
-        self.env = EnvironmentDetector.get_environment_info()
-        self.theme = ThemeManager()
-        self.layout = PageLayoutManager()
-        self.stats = WritingStats()
+        self.is_gui = isinstance(stdscr, GuiCursesScreen)
+        self.env = EnvironmentDetector.get_environment_info(gui_mode=self.is_gui)
+        self.config = ConfigManager()
+        self.theme = ThemeManager(
+            gui_screen=stdscr if self.is_gui else None,
+            initial_index=self.config.data["theme_index"],
+        )
+        self.layout = PageLayoutManager(initial_index=self.config.data["layout_index"])
+        self.stats = WritingStats(word_goal=self.config.data["word_goal"])
         self.root_dir = FileManager.get_documents_root()
 
         self.lines = [""]
@@ -634,25 +1038,63 @@ class WritistApp:
         self.scroll_row = 0
         self.current_file = None
         self.dirty = False
-        self.status_message = "Writist V1.1"
+        self.last_query = ""
+        self.undo_stack = []
+        self.status_message = f"{APP_TITLE} ready"
 
-        self.show_metrics = {
-            "chars": True,
-            "words": True,
-            "paragraphs": True,
-            "read_time": True,
-        }
+        self.show_metrics = dict(self.config.data["show_metrics"])
+
+        if initial_file:
+            self._try_load_initial_file(initial_file)
+
+    def _try_load_initial_file(self, raw_path):
+        try:
+            resolved = FileManager.resolve_within_root(raw_path, root=self.root_dir)
+            if resolved.is_file() and FileManager.is_supported(resolved):
+                self.lines = FileManager.load_file(resolved, root=self.root_dir)
+                self.current_file = str(resolved)
+                self.stats.reset_baseline(self.stats.analyze_text(self.lines)["words"])
+                self.status_message = f"Loaded {resolved.name}"
+        except Exception as err:
+            self.status_message = f"Startup open skipped: {err}"
+
+    def _push_undo(self):
+        snapshot = (list(self.lines), self.cursor_y, self.cursor_x)
+        if not self.undo_stack or self.undo_stack[-1][0] != snapshot[0]:
+            self.undo_stack.append(snapshot)
+            if len(self.undo_stack) > 100:
+                self.undo_stack.pop(0)
+
+    def _action_undo(self):
+        if not self.undo_stack:
+            self.status_message = "Nothing to undo."
+            return
+        lines, cy, cx = self.undo_stack.pop()
+        self.lines = lines
+        self.cursor_y = min(cy, len(self.lines) - 1)
+        self.cursor_x = min(cx, len(self.lines[self.cursor_y]))
+        self.dirty = True
+        self.stats.reset_baseline(self.stats.analyze_text(self.lines)["words"])
+        self.status_message = "Undid last change."
+
+    def _persist_prefs(self):
+        self.config.data["theme_index"] = self.theme.current_index
+        self.config.data["layout_index"] = self.layout.preset_index
+        self.config.data["word_goal"] = self.stats.word_goal
+        self.config.data["show_metrics"] = dict(self.show_metrics)
+        self.config.save()
 
     def run(self):
-        EnvironmentDetector.request_fullscreen()
-        try:
-            curses.raw()
-        except curses.error:
+        if not self.is_gui:
+            EnvironmentDetector.request_fullscreen()
             try:
-                curses.cbreak()
+                curses.raw()
             except curses.error:
-                pass
-        curses.noecho()
+                try:
+                    curses.cbreak()
+                except curses.error:
+                    pass
+            curses.noecho()
         self.stdscr.keypad(True)
         self.stdscr.timeout(500)
         self.theme.apply_theme()
@@ -665,6 +1107,7 @@ class WritistApp:
             if not self._handle_keypress(key):
                 break
 
+        self._persist_prefs()
         self.stats.save_overall_words()
 
     def _build_visual_rows(self, col_width):
@@ -695,11 +1138,15 @@ class WritistApp:
         return 0, 0
 
     def _handle_keypress(self, key):
+        max_y, _ = self.stdscr.getmaxyx()
+        page_step = max(1, max_y - 4)
+
         if key == curses.KEY_RESIZE:
-            try:
-                curses.resizeterm(*self.stdscr.getmaxyx())
-            except curses.error:
-                pass
+            if not self.is_gui:
+                try:
+                    curses.resizeterm(*self.stdscr.getmaxyx())
+                except curses.error:
+                    pass
             return True
         if key == 17:
             if self.dirty:
@@ -711,6 +1158,12 @@ class WritistApp:
             return False
         elif key in (7, curses.KEY_F1):
             self._open_command_menu()
+        elif key == 6:
+            self._action_find()
+        elif key == 26:
+            self._action_undo()
+        elif key == 23:
+            self._action_set_goal()
         elif key == 19:
             self._action_save()
         elif key == 15:
@@ -718,8 +1171,7 @@ class WritistApp:
         elif key == 14:
             self._action_new_file()
         elif key == 20:
-            name = self.theme.cycle_theme()
-            self.status_message = f"Theme: {name}"
+            self._action_cycle_theme()
         elif key == 18:
             self._action_set_timer()
         elif key == 25:
@@ -728,7 +1180,14 @@ class WritistApp:
             self._action_toggle_metrics()
         elif key == 16:
             preset = self.layout.cycle_preset()
+            self._persist_prefs()
             self.status_message = f"Page size: {preset}"
+        elif key == curses.KEY_PPAGE:
+            self.cursor_y = max(0, self.cursor_y - page_step)
+            self.cursor_x = min(self.cursor_x, len(self.lines[self.cursor_y]))
+        elif key == curses.KEY_NPAGE:
+            self.cursor_y = min(len(self.lines) - 1, self.cursor_y + page_step)
+            self.cursor_x = min(self.cursor_x, len(self.lines[self.cursor_y]))
         elif key == curses.KEY_UP:
             if self.cursor_y > 0:
                 self.cursor_y -= 1
@@ -754,6 +1213,7 @@ class WritistApp:
         elif key == curses.KEY_END:
             self.cursor_x = len(self.lines[self.cursor_y])
         elif key in (10, 13, curses.KEY_ENTER):
+            self._push_undo()
             current = self.lines[self.cursor_y]
             self.lines[self.cursor_y] = current[: self.cursor_x]
             self.lines.insert(self.cursor_y + 1, current[self.cursor_x :])
@@ -762,11 +1222,13 @@ class WritistApp:
             self._mark_modified()
         elif key in (8, 127, curses.KEY_BACKSPACE):
             if self.cursor_x > 0:
+                self._push_undo()
                 line = self.lines[self.cursor_y]
                 self.lines[self.cursor_y] = line[: self.cursor_x - 1] + line[self.cursor_x :]
                 self.cursor_x -= 1
                 self._mark_modified()
             elif self.cursor_y > 0:
+                self._push_undo()
                 prev_len = len(self.lines[self.cursor_y - 1])
                 self.lines[self.cursor_y - 1] += self.lines.pop(self.cursor_y)
                 self.cursor_y -= 1
@@ -775,17 +1237,21 @@ class WritistApp:
         elif key == curses.KEY_DC:
             line = self.lines[self.cursor_y]
             if self.cursor_x < len(line):
+                self._push_undo()
                 self.lines[self.cursor_y] = line[: self.cursor_x] + line[self.cursor_x + 1 :]
                 self._mark_modified()
             elif self.cursor_y < len(self.lines) - 1:
+                self._push_undo()
                 self.lines[self.cursor_y] += self.lines.pop(self.cursor_y + 1)
                 self._mark_modified()
         elif key == 9:
+            self._push_undo()
             line = self.lines[self.cursor_y]
             self.lines[self.cursor_y] = line[: self.cursor_x] + "    " + line[self.cursor_x :]
             self.cursor_x += 4
             self._mark_modified()
         elif 32 <= key <= 126:
+            self._push_undo()
             ch = chr(key)
             line = self.lines[self.cursor_y]
             self.lines[self.cursor_y] = line[: self.cursor_x] + ch + line[self.cursor_x :]
@@ -809,7 +1275,7 @@ class WritistApp:
         self.stdscr.timeout(-1)
         self.stdscr.erase()
         max_y, max_x = self.stdscr.getmaxyx()
-        banner_attr = curses.A_BOLD | curses.A_REVERSE if is_warning else self.theme.attr(2)
+        banner_attr = (curses.A_BOLD | curses.A_REVERSE) if is_warning else self.theme.attr(2)
         self._safe_addstr(2, 4, f" {title} ", banner_attr)
 
         wrap_width = max(16, max_x - 8)
@@ -868,7 +1334,7 @@ class WritistApp:
 
         doc_name = Path(self.current_file).name if self.current_file else "[Untitled.txt]"
         dirty_flag = "*" if self.dirty else ""
-        header_left = f" WRITIST V1.1 | {doc_name}{dirty_flag}"
+        header_left = f" WRITIST V{APP_VERSION} | {doc_name}{dirty_flag}"
         header_candidates = [
             f"{self.layout.current_name} | {self.stats.get_timer_status()} | {self.theme.current_name} ",
             f"{self.layout.current_name} | {self.stats.get_timer_status()} ",
@@ -913,14 +1379,18 @@ class WritistApp:
             metric_parts.append(f"P:{metrics['paragraphs']}")
         if self.show_metrics["read_time"]:
             metric_parts.append(f"R:{metrics['read_time']}")
+        goal_str = self.stats.get_goal_status()
+        if goal_str:
+            metric_parts.append(goal_str)
         metric_parts.append(f"S:{self.stats.session_words_typed}w ({self.stats.get_session_elapsed()})")
         metric_parts.append(f"T:{self.stats.overall_words}w")
         self._safe_addstr(max_y - 2, 0, self._fit_bar(metric_parts, max_x), self.theme.attr(2))
 
         footer_parts = [
             self.status_message,
+            "Ctrl+F:Find",
+            "Ctrl+Z:Undo",
             "Ctrl+O:Files",
-            "Ctrl+P:Page",
             "Ctrl+G:Menu",
             "Ctrl+Q:Quit",
         ]
@@ -938,20 +1408,60 @@ class WritistApp:
 
     def _prompt_input(self, prompt_text, secret=False):
         max_y, max_x = self.stdscr.getmaxyx()
-        if not secret:
+        if not self.is_gui and not secret:
             curses.echo()
         self.stdscr.timeout(-1)
         self._safe_addstr(max_y - 1, 0, (" " + prompt_text).ljust(max_x)[:max_x], self.theme.attr(2))
         start_x = min(len(prompt_text) + 1, max(0, max_x - 2))
         try:
             self.stdscr.move(max_y - 1, start_x)
-            raw = self.stdscr.getstr(max_y - 1, start_x, max(1, max_x - start_x - 1))
+            if self.is_gui:
+                raw = self.stdscr.getstr(max_y - 1, start_x, max(1, max_x - start_x - 1), secret=secret)
+            else:
+                raw = self.stdscr.getstr(max_y - 1, start_x, max(1, max_x - start_x - 1))
             value = raw.decode("utf-8", errors="ignore").strip()
         except curses.error:
             value = ""
-        curses.noecho()
+        if not self.is_gui:
+            curses.noecho()
         self.stdscr.timeout(500)
         return value
+
+    def _action_cycle_theme(self):
+        name = self.theme.cycle_theme()
+        self._persist_prefs()
+        self.status_message = f"Theme: {name}"
+
+    def _action_find(self):
+        prompt = f"Find [{self.last_query}]: " if self.last_query else "Find: "
+        query = self._prompt_input(prompt) or self.last_query
+        if not query:
+            return
+        self.last_query = query
+        needle = query.lower()
+
+        # Search from current cursor forward, then wrap around.
+        total = len(self.lines)
+        for offset in range(total):
+            idx = (self.cursor_y + offset) % total
+            line = self.lines[idx].lower()
+            start_col = self.cursor_x + 1 if offset == 0 else 0
+            pos = line.find(needle, start_col)
+            if pos != -1:
+                self.cursor_y = idx
+                self.cursor_x = pos
+                self.status_message = f"Found '{query}' at line {idx + 1}."
+                return
+        self.status_message = f"'{query}' not found."
+
+    def _action_set_goal(self):
+        val = self._prompt_input("Session word goal (0 to disable): ")
+        if val.isdigit():
+            self.stats.word_goal = int(val)
+            self._persist_prefs()
+            self.status_message = (
+                f"Word goal set to {self.stats.word_goal}." if self.stats.word_goal > 0 else "Word goal disabled."
+            )
 
     def _open_command_menu(self):
         options = [
@@ -962,8 +1472,11 @@ class WritistApp:
             ("5. Page Size Settings", self._action_page_settings),
             ("6. Toggle Counters (Chars/Words/Paras/Read)", self._action_toggle_metrics),
             ("7. Set Writing Timer", self._action_set_timer),
-            ("8. Cycle Writer Theme", lambda: self.theme.cycle_theme()),
+            ("8. Cycle Writer Theme", self._action_cycle_theme),
             ("9. Transfer File (WebDAV)", self._action_transfer),
+            ("F. Find in Document", self._action_find),
+            ("U. Undo Last Edit", self._action_undo),
+            ("W. Set Session Word Goal", self._action_set_goal),
             ("S. Keyboard Shortcuts", self._action_shortcuts),
             ("A. About Writist", self._action_about),
             ("0. Return to Editor", lambda: None),
@@ -973,7 +1486,7 @@ class WritistApp:
         while True:
             self.stdscr.erase()
             max_y, max_x = self.stdscr.getmaxyx()
-            self._safe_addstr(1, 3, "=== WRITIST V1.1 COMMAND MENU ===", self.theme.attr(3))
+            self._safe_addstr(1, 3, f"=== WRITIST V{APP_VERSION} COMMAND MENU ===", self.theme.attr(3))
             for idx, (label, _) in enumerate(options):
                 attr = self.theme.attr(2) if idx == selected else self.theme.attr(1)
                 self._safe_addstr(3 + idx, 5, f" {label} ".ljust(min(55, max(1, max_x - 6))), attr)
@@ -985,6 +1498,18 @@ class WritistApp:
                 selected = (selected - 1) % len(options)
             elif key == curses.KEY_DOWN:
                 selected = (selected + 1) % len(options)
+            elif key in (ord("f"), ord("F")):
+                self.stdscr.timeout(500)
+                self._action_find()
+                return
+            elif key in (ord("u"), ord("U")):
+                self.stdscr.timeout(500)
+                self._action_undo()
+                return
+            elif key in (ord("w"), ord("W")):
+                self.stdscr.timeout(500)
+                self._action_set_goal()
+                return
             elif key in (ord("s"), ord("S")):
                 self.stdscr.timeout(500)
                 self._action_shortcuts()
@@ -995,7 +1520,7 @@ class WritistApp:
                 return
             elif ord("0") <= key <= ord("9"):
                 num = key - ord("0")
-                idx = 11 if num == 0 else num - 1
+                idx = len(options) - 1 if num == 0 else num - 1
                 if idx < len(options):
                     self.stdscr.timeout(500)
                     options[idx][1]()
@@ -1057,6 +1582,7 @@ class WritistApp:
             elif key in (10, 13, curses.KEY_ENTER):
                 self.layout.preset_index = selected
                 self.scroll_row = 0
+                self._persist_prefs()
                 self.status_message = f"Page size: {self.layout.current_name}"
                 break
         self.stdscr.timeout(500)
@@ -1071,6 +1597,7 @@ class WritistApp:
         self.scroll_row = 0
         self.current_file = None
         self.dirty = False
+        self.undo_stack.clear()
         self.stats.reset_baseline(0)
         self.status_message = "Started new document."
 
@@ -1148,6 +1675,7 @@ class WritistApp:
                         self.cursor_x = 0
                         self.scroll_row = 0
                         self.dirty = False
+                        self.undo_stack.clear()
                         self.stats.reset_baseline(self.stats.analyze_text(self.lines)["words"])
                         self.status_message = f"Loaded {target.name}"
                     except Exception as err:
@@ -1245,6 +1773,7 @@ class WritistApp:
                 selected = (selected + 1) % len(keys)
             elif key in (32, 10, 13, curses.KEY_ENTER):
                 self.show_metrics[keys[selected]] = not self.show_metrics[keys[selected]]
+                self._persist_prefs()
         self.stdscr.timeout(500)
 
     def _action_set_timer(self):
@@ -1285,7 +1814,7 @@ class WritistApp:
     def _action_about(self):
         self.stdscr.timeout(-1)
         self.stdscr.erase()
-        self._safe_addstr(2, 4, "WRITIST V1.1 - Minimalist Linux Writerdeck", self.theme.attr(3))
+        self._safe_addstr(2, 4, f"WRITIST V{APP_VERSION} - Minimalist Linux Writerdeck", self.theme.attr(3))
         self._safe_addstr(3, 4, "Copyright (c) 2026 Kira Herdman.", self.theme.attr(1))
         self._safe_addstr(4, 4, "License: GNU General Public License v3.0 (GPLv3)", self.theme.attr(1))
         self._safe_addstr(6, 4, f"Env: {self.env['mode']} | TERM={self.env['term']} | Font={self.env['font']}", self.theme.attr(1))
@@ -1296,15 +1825,39 @@ class WritistApp:
         self.stdscr.timeout(500)
 
 
-# Application entry point that spawns a monospace terminal app if needed and starts curses safely.
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--version", action="store_true")
+    parser.add_argument("--no-gui", action="store_true")
+    parser.add_argument("--file", dest="file_path", default=None)
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
+# Application entry point that uses a fullscreen GUI border on GUI systems and curses/TTY otherwise.
 def main():
-    if EnvironmentDetector.launch_in_terminal_if_needed():
+    args = _parse_args(sys.argv[1:])
+    if args.version:
+        print(APP_TITLE)
         return
+
     EnvironmentDetector.ensure_locale()
     EnvironmentDetector.ensure_valid_term()
+    cfg = ConfigManager()
+
+    if EnvironmentDetector.can_use_gui_window(allow_gui=not args.no_gui):
+        gui_screen = GuiCursesScreen(font_size=cfg.data.get("font_size", 15))
+        try:
+            WritistApp(gui_screen, initial_file=args.file_path).run()
+        finally:
+            gui_screen.close()
+        return
+
+    if EnvironmentDetector.launch_in_terminal_if_needed():
+        return
     EnvironmentDetector.request_fullscreen()
     try:
-        curses.wrapper(lambda stdscr: WritistApp(stdscr).run())
+        curses.wrapper(lambda stdscr: WritistApp(stdscr, initial_file=args.file_path).run())
     except curses.error as err:
         print(f"Writist terminal error: {err}")
         print("Try: TERM=xterm-256color writist  (or TERM=linux writist in a TTY)")
